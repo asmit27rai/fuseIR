@@ -1,0 +1,24 @@
+cmake_minimum_required(VERSION 3.20)
+project(fuseir VERSION 0.1.0 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+option(FUSEIR_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+add_library(fuseir_core STATIC
+    src/tensor.cpp
+    src/ops.cpp
+    src/ir.cpp
+    src/ir_printer.cpp
+    src/ir_verifier.cpp
+    src/graph_builder.cpp
+    src/executor.cpp
+)
+target_include_directories(fuseir_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(fuseir_core PRIVATE -Wall -Wextra -Wpedantic)
+if(FUSEIR_ENABLE_SANITIZERS)
+    target_compile_options(fuseir_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    target_link_options(fuseir_core PUBLIC -fsanitize=address,undefined)
+endif()
+add_executable(fuseir_cli src/main_cli.cpp)
+target_link_libraries(fuseir_cli PRIVATE fuseir_core)

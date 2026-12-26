@@ -1,0 +1,10 @@
+build/
+build-san/
+cmake-build-*/
+**/__pycache__/
+*.pyc
+*.o
+*.a
+*.so
+*.f32
+.DS_Store
