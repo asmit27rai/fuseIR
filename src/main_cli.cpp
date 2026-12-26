@@ -1,15 +1,18 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include "fuseir/executor.hpp"
 #include "fuseir/graph_builder.hpp"
 #include "fuseir/ir_printer.hpp"
+#include "fuseir/pass.hpp"
+#include "fuseir/passes/dce.hpp"
 using namespace std;
 int main(int argc, char** argv) {
     string graph_path, inputs_dir, output_path;
-    bool dump_ir = false, print_stats = false;
+    bool dump_ir = false, print_stats = false, run_opt = false;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--graph" && i + 1 < argc) graph_path = argv[++i];
@@ -17,11 +20,17 @@ int main(int argc, char** argv) {
         else if (arg == "--output" && i + 1 < argc) output_path = argv[++i];
         else if (arg == "--dump-ir") dump_ir = true;
         else if (arg == "--stats") print_stats = true;
+        else if (arg == "--opt") run_opt = true;
         else return 2;
     }
     if (graph_path.empty()) return 2;
     try {
         fuseir::IRGraph graph = fuseir::load_graph_from_json_file(graph_path);
+        if (run_opt) {
+            fuseir::PassManager pm;
+            pm.add_pass(make_unique<fuseir::DeadCodeEliminationPass>());
+            pm.run(graph);
+        }
         if (dump_ir) cout << fuseir::print_ir(graph);
         if (!inputs_dir.empty()) {
             unordered_map<string, fuseir::Tensor> inputs;

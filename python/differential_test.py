@@ -31,7 +31,7 @@ def reference_llama_mlp_oracle(B, S, H, I, eps, x, w_norm, w_gate, w_up, w_down)
             u = sum(h[hb + k] * w_up[k * I + col] for k in range(H))
             swiglu[sb + col] = (g / (1.0 + math.exp(-g))) * u
     return [sum(swiglu[row * I + k] * w_down[k * H + col] for k in range(I)) for row in range(M) for col in range(H)]
-def run_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, seed: int, tol: float):
+def run_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, seed: int, tol: float, opt: bool = False):
     eps, rng = 1e-6, random.Random(seed)
     x = make_randn(B * S * H, rng, 0.5)
     w_norm = make_randn(H, rng, 1.0)
@@ -46,17 +46,37 @@ def run_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, seed: in
         graph_path.write_text(json.dumps(export_llama_mlp(B, S, H, I, eps)))
         in_dir.mkdir()
         for fname, buf in [("x.f32", x), ("w_norm.f32", w_norm), ("w_gate.f32", w_gate), ("w_up.f32", w_up), ("w_down.f32", w_down)]: write_f32(in_dir / fname, buf)
-        subprocess.run([str(cli_path), "--graph", str(graph_path), "--inputs-dir", str(in_dir), "--output", str(out_path)], check=True)
+        cmd = [str(cli_path), "--graph", str(graph_path), "--inputs-dir", str(in_dir), "--output", str(out_path)]
+        if opt: cmd.append("--opt")
+        subprocess.run(cmd, check=True)
         actual = read_f32(out_path)
         if len(actual) != len(ref_out): return False
         diff = max(abs(a - r) for a, r in zip(actual, ref_out))
-        print(f"{'PASS' if diff < tol else 'FAIL'} {name} ({B},{S},{H}->{I}) max_abs_diff={diff:.3e}")
+        print(f"{'PASS' if diff < tol else 'FAIL'} {name} ({B},{S},{H}->{I}) opt={opt} max_abs_diff={diff:.3e}")
         return diff < tol
+def test_dce_pass(cli_path: Path):
+    graph = export_llama_mlp(1, 4, 8, 16, 1e-6)
+    graph["nodes"].extend([
+        {"op": "constant", "output": "dead_const", "inputs": [], "attrs": {"scalar_value": 42.0}},
+        {"op": "add", "output": "dead_add", "inputs": ["x", "dead_const"]},
+        {"op": "silu", "output": "dead_silu", "inputs": ["dead_add"]},
+    ])
+    with tempfile.TemporaryDirectory(prefix="fuseir_dce_") as tmpdir:
+        gpath = Path(tmpdir) / "dead.json"
+        gpath.write_text(json.dumps(graph))
+        raw_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--dump-ir"], capture_output=True, text=True, check=True).stdout
+        opt_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--opt", "--dump-ir"], capture_output=True, text=True, check=True).stdout
+        raw_ops = sum(1 for ln in raw_ir.splitlines() if " = " in ln)
+        opt_ops = sum(1 for ln in opt_ir.splitlines() if " = " in ln)
+        ok = (raw_ops == opt_ops + 3) and ("42" not in opt_ir)
+        print(f"{'PASS' if ok else 'FAIL'} dce raw_ops={raw_ops} opt_ops={opt_ops}")
+        return ok
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--cli", type=Path, required=True)
     p.add_argument("--tol", type=float, default=1e-4)
     a = p.parse_args()
     cases = [("tiny", 1, 4, 16, 32, 11), ("non_pow2", 1, 7, 23, 47, 22), ("batched", 2, 8, 32, 64, 33), ("medium", 1, 16, 64, 176, 44)]
-    if not all(run_case(a.cli, n, B, S, H, I, s, a.tol) for n, B, S, H, I, s in cases): sys.exit(1)
+    ok = test_dce_pass(a.cli) and all(run_case(a.cli, n, B, S, H, I, s, a.tol, opt=True) for n, B, S, H, I, s in cases)
+    if not ok: sys.exit(1)
 if __name__ == "__main__": main()

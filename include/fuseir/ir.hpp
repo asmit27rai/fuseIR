@@ -54,6 +54,7 @@ public:
     const vector<ValueId>& inputs() const { return input_ids_; }
     const vector<ValueId>& outputs() const { return output_ids_; }
     const unordered_map<ValueId, Tensor>& constants() const { return constants_; }
+    unordered_map<ValueId, Tensor>& mutable_constants() { return constants_; }
     optional<ValueId> find_value_by_name(const string& name) const;
 private:
     string name_;
