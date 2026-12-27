@@ -71,12 +71,72 @@ def test_dce_pass(cli_path: Path):
         ok = (raw_ops == opt_ops + 3) and ("42" not in opt_ir)
         print(f"{'PASS' if ok else 'FAIL'} dce raw_ops={raw_ops} opt_ops={opt_ops}")
         return ok
+def test_const_fold_and_algebraic(cli_path: Path):
+    graph = {
+        "name": "fold_alg",
+        "inputs": [{"name": "x", "shape": [2, 4], "dtype": "f32"}],
+        "nodes": [
+            {"op": "constant", "output": "c2", "inputs": [], "attrs": {"scalar_value": 2.0}},
+            {"op": "constant", "output": "c3", "inputs": [], "attrs": {"scalar_value": 3.0}},
+            {"op": "constant", "output": "c5", "inputs": [], "attrs": {"scalar_value": 5.0}},
+            {"op": "add", "output": "c23", "inputs": ["c2", "c3"]},
+            {"op": "sub", "output": "zero_folded", "inputs": ["c23", "c5"]},
+            {"op": "div", "output": "one_folded", "inputs": ["c5", "c5"]},
+            {"op": "add", "output": "x_plus_0", "inputs": ["x", "zero_folded"]},
+            {"op": "mul", "output": "x_mul_1", "inputs": ["x_plus_0", "one_folded"]},
+            {"op": "pow", "output": "x_pow_1", "inputs": ["x_mul_1"], "attrs": {"exponent": 1.0}},
+            {"op": "div", "output": "x_div_1", "inputs": ["x_pow_1", "one_folded"]},
+            {"op": "add", "output": "out", "inputs": ["x_div_1", "c23"]},
+        ],
+        "outputs": ["out"],
+    }
+    x_vals = [1.0, -2.0, 3.5, 0.25, -4.0, 5.0, 6.5, -1.5]
+    expected = [v + 5.0 for v in x_vals]
+    with tempfile.TemporaryDirectory(prefix="fuseir_fold_") as tmpdir:
+        tmp = Path(tmpdir)
+        gpath, in_dir, out_path = tmp / "g.json", tmp / "in", tmp / "out.f32"
+        gpath.write_text(json.dumps(graph))
+        in_dir.mkdir()
+        write_f32(in_dir / "x.f32", x_vals)
+        raw_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--dump-ir"], capture_output=True, text=True, check=True).stdout
+        opt_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--opt", "--dump-ir", "--inputs-dir", str(in_dir), "--output", str(out_path)], capture_output=True, text=True, check=True).stdout
+        raw_ops = sum(1 for ln in raw_ir.splitlines() if " = " in ln)
+        opt_ops = sum(1 for ln in opt_ir.splitlines() if " = " in ln)
+        actual = read_f32(out_path)
+        diff = max(abs(a - r) for a, r in zip(actual, expected))
+        ok = (raw_ops == 11) and (opt_ops == 2) and (diff < 1e-6)
+        print(f"{'PASS' if ok else 'FAIL'} fold_alg raw_ops={raw_ops} opt_ops={opt_ops} max_abs_diff={diff:.3e}")
+        return ok
+def test_fusion_analyzer(cli_path: Path):
+    diamond = {
+        "name": "diamond_cycle",
+        "inputs": [{"name": "x", "shape": [2, 4], "dtype": "f32"}],
+        "nodes": [
+            {"op": "pow", "output": "a", "inputs": ["x"], "attrs": {"exponent": 2.0}},
+            {"op": "silu", "output": "b", "inputs": ["a"]},
+            {"op": "add", "output": "c", "inputs": ["a", "b"]},
+        ],
+        "outputs": ["c"],
+    }
+    llama = export_llama_mlp(1, 4, 8, 16, 1e-6)
+    with tempfile.TemporaryDirectory(prefix="fuseir_fa_") as tmpdir:
+        tmp = Path(tmpdir)
+        dpath, lpath = tmp / "diamond.json", tmp / "llama.json"
+        dpath.write_text(json.dumps(diamond))
+        lpath.write_text(json.dumps(llama))
+        d_rep = subprocess.run([str(cli_path), "--graph", str(dpath), "--analyze-fusion"], capture_output=True, text=True, check=True).stdout
+        l_rep = subprocess.run([str(cli_path), "--graph", str(lpath), "--analyze-fusion"], capture_output=True, text=True, check=True).stdout
+        ok_diamond = ("(pow:elementwise) -> " in d_rep) and ("SKIP (cycle_detected)" in d_rep) and ("(silu:elementwise) -> " in d_rep) and ("FUSE (ok)" in d_rep)
+        ok_llama = ("(pow:elementwise) -> " in l_rep) and ("(mean:reduction)" in l_rep) and ("(matmul:contraction) -> " in l_rep) and ("(silu:elementwise) : FUSE (ok)" in l_rep) and ("SKIP (unsupported_category_pair)" in l_rep)
+        ok = ok_diamond and ok_llama
+        print(f"{'PASS' if ok else 'FAIL'} fusion_analysis diamond={ok_diamond} llama={ok_llama}")
+        return ok
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--cli", type=Path, required=True)
     p.add_argument("--tol", type=float, default=1e-4)
     a = p.parse_args()
     cases = [("tiny", 1, 4, 16, 32, 11), ("non_pow2", 1, 7, 23, 47, 22), ("batched", 2, 8, 32, 64, 33), ("medium", 1, 16, 64, 176, 44)]
-    ok = test_dce_pass(a.cli) and all(run_case(a.cli, n, B, S, H, I, s, a.tol, opt=True) for n, B, S, H, I, s in cases)
+    ok = test_dce_pass(a.cli) and test_const_fold_and_algebraic(a.cli) and test_fusion_analyzer(a.cli) and all(run_case(a.cli, n, B, S, H, I, s, a.tol, opt=True) for n, B, S, H, I, s in cases)
     if not ok: sys.exit(1)
 if __name__ == "__main__": main()
