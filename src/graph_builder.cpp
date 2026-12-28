@@ -145,7 +145,7 @@ IRGraph load_graph_from_json_string(const string& json_text) {
             case OpType::Rsqrt: out_id = builder.rsqrt(resolve(jinputs.at(0)), out_name); break;
             case OpType::Mean: out_id = builder.mean(resolve(jinputs.at(0)), jattrs.value("axis", -1), jattrs.value("keep_dims", true), out_name); break;
             case OpType::MatMul: out_id = builder.matmul(resolve(jinputs.at(0)), resolve(jinputs.at(1)), out_name); break;
-            case OpType::Input: throw runtime_error("Input op must be listed under 'inputs'");
+            case OpType::Input: case OpType::FusedElementwise: case OpType::FusedRMSNorm: case OpType::FusedMatMulEpilogue: throw runtime_error("Unsupported op in JSON loader: " + op_type_to_string(op));
         }
         if (name_to_id.count(out_name)) throw runtime_error("Duplicate output name in JSON graph: '" + out_name + "'");
         name_to_id[out_name] = out_id;

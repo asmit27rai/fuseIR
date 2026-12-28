@@ -22,7 +22,7 @@ bool ConstantFoldingPass::run(IRGraph& graph) {
             case OpType::Rsqrt: folded = ops::rsqrt(consts.at(node.inputs[0])); break;
             case OpType::Mean: folded = ops::mean(consts.at(node.inputs[0]), node.attrs.axis, node.attrs.keep_dims); break;
             case OpType::MatMul: folded = ops::matmul(consts.at(node.inputs[0]), consts.at(node.inputs[1])); break;
-            case OpType::Input: case OpType::Constant: continue;
+            case OpType::Input: case OpType::Constant: case OpType::FusedElementwise: case OpType::FusedRMSNorm: case OpType::FusedMatMulEpilogue: continue;
         }
         bool is_scalar = folded.shape().empty() && folded.numel() == 1;
         float scalar_val = is_scalar ? folded[0] : 0.0f;

@@ -15,9 +15,13 @@ add_library(fuseir_core STATIC
     src/executor.cpp
     src/pass.cpp
     src/fusion_analysis.cpp
+    src/dot_exporter.cpp
     src/passes/dce.cpp
     src/passes/constant_folding.cpp
     src/passes/algebraic_simplify.cpp
+    src/passes/rmsnorm_fusion.cpp
+    src/passes/elementwise_fusion.cpp
+    src/passes/matmul_epilogue_fusion.cpp
 )
 target_include_directories(fuseir_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(fuseir_core PRIVATE -Wall -Wextra -Wpedantic)
