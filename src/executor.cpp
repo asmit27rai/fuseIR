@@ -17,8 +17,10 @@ void dispatch_node_into(const OpNode& node, const vector<Tensor>& env, Tensor& o
         case OpType::Pow: ops::pow_into(env[node.inputs[0]], node.attrs.exponent, out); break;
         case OpType::Rsqrt: ops::rsqrt_into(env[node.inputs[0]], out); break;
         case OpType::Mean: ops::mean_into(env[node.inputs[0]], node.attrs.axis, node.attrs.keep_dims, out); break;
+        case OpType::Softmax: ops::softmax_into(env[node.inputs[0]], node.attrs.axis, out); break;
         case OpType::MatMul: ops::matmul_into(env[node.inputs[0]], env[node.inputs[1]], out); break;
         case OpType::FusedRMSNorm: ops::fused_rmsnorm_into(env[node.inputs[0]], env[node.inputs[1]], node.attrs.eps, out); break;
+        case OpType::FusedAttentionScore: ops::fused_attention_score_into(env[node.inputs[0]], env[node.inputs[1]], node.attrs.scale, out); break;
         case OpType::FusedElementwise: {
             arg_buf.clear();
             for (ValueId id : node.inputs) arg_buf.push_back(env[id]);
@@ -74,7 +76,7 @@ ExecutionResult UnfusedExecutor::run(const IRGraph& graph, const unordered_map<s
     result.stats.total_time_us = chrono::duration<double, micro>(Clock::now() - total_start).count();
     return result;
 }
-ArenaExecutor::ArenaExecutor(const IRGraph& graph, bool verify_before_plan) : graph_(graph) {
+ArenaExecutor::ArenaExecutor(const IRGraph& graph, bool verify_before_plan, bool use_jit) : graph_(graph), use_jit_(use_jit) {
     if (verify_before_plan) verify_ir_or_throw(graph_);
     plan_ = plan_static_memory(graph_);
     arena_ = MemoryArena(plan_.arena_bytes);
@@ -85,6 +87,36 @@ ArenaExecutor::ArenaExecutor(const IRGraph& graph, bool verify_before_plan) : gr
         env_[vid] = Tensor::view_arena(v.shape, arena_.owner(), arena_.ptr_at(offset), v.dtype);
     }
     arg_buf_.reserve(16);
+    ptr_buf_.reserve(16);
+    if (use_jit_) {
+        auto& jit = JitCompiler::instance();
+        for (const auto& node : graph_.nodes()) {
+            const Shape& out_shape = graph_.value(node.output).shape;
+            if (node.op == OpType::FusedElementwise) {
+                vector<JitInputMode> modes;
+                bool ok = true;
+                for (ValueId id : node.inputs) {
+                    const Shape& s = graph_.value(id).shape;
+                    if (s == out_shape) modes.push_back(JitInputMode::Contiguous);
+                    else if (compute_numel(s) == 1) modes.push_back(JitInputMode::Scalar);
+                    else { ok = false; break; }
+                }
+                if (ok) jit_elem_fns_[node.output] = jit.compile_elementwise(node.attrs.fused_ops, modes);
+            } else if (node.op == OpType::FusedMatMulEpilogue) {
+                vector<JitInputMode> modes;
+                bool ok = true;
+                const int64_t N = out_shape.back();
+                for (size_t i = 2; i < node.inputs.size(); ++i) {
+                    const Shape& s = graph_.value(node.inputs[i]).shape;
+                    if (s == out_shape) modes.push_back(JitInputMode::Contiguous);
+                    else if (compute_numel(s) == 1) modes.push_back(JitInputMode::Scalar);
+                    else if (s.size() == 1 && s[0] == N) modes.push_back(JitInputMode::BroadcastLastDim);
+                    else { ok = false; break; }
+                }
+                if (ok) jit_epil_fns_[node.output] = jit.compile_epilogue(node.attrs.fused_ops, modes);
+            }
+        }
+    }
 }
 ExecutionResult ArenaExecutor::run(const unordered_map<string, Tensor>& named_inputs) {
     using Clock = chrono::steady_clock;
@@ -105,7 +137,19 @@ ExecutionResult ArenaExecutor::run(const unordered_map<string, Tensor>& named_in
         if (node.op == OpType::Input || node.op == OpType::Constant) continue;
         const auto op_start = Clock::now();
         Tensor& out = env_[node.output];
-        dispatch_node_into(node, env_, out, arg_buf_);
+        if (use_jit_ && node.op == OpType::FusedElementwise && jit_elem_fns_.count(node.output)) {
+            ptr_buf_.clear();
+            for (ValueId id : node.inputs) ptr_buf_.push_back(env_[id].data());
+            jit_elem_fns_[node.output](ptr_buf_.data(), out.data(), out.numel());
+        } else if (use_jit_ && node.op == OpType::FusedMatMulEpilogue && jit_epil_fns_.count(node.output)) {
+            ops::matmul_into(env_[node.inputs[0]], env_[node.inputs[1]], out);
+            ptr_buf_.clear();
+            for (size_t i = 2; i < node.inputs.size(); ++i) ptr_buf_.push_back(env_[node.inputs[i]].data());
+            const int64_t N = out.shape().back();
+            jit_epil_fns_[node.output](out.data(), ptr_buf_.data(), out.numel() / N, N);
+        } else {
+            dispatch_node_into(node, env_, out, arg_buf_);
+        }
         const auto op_end = Clock::now();
         size_t bytes_read = 0;
         for (ValueId in_id : node.inputs) bytes_read += env_[in_id].nbytes();

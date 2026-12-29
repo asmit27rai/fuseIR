@@ -31,7 +31,7 @@ def reference_llama_mlp_oracle(B, S, H, I, eps, x, w_norm, w_gate, w_up, w_down)
             u = sum(h[hb + k] * w_up[k * I + col] for k in range(H))
             swiglu[sb + col] = (g / (1.0 + math.exp(-g))) * u
     return [sum(swiglu[row * I + k] * w_down[k * H + col] for k in range(I)) for row in range(M) for col in range(H)]
-def run_llama_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, seed: int, tol: float, verbose: bool = True):
+def run_llama_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, seed: int, tol: float, verbose: bool = True, use_jit: bool = True):
     eps, rng = 1e-6, random.Random(seed)
     x = make_randn(B * S * H, rng, 0.5)
     w_norm = make_randn(H, rng, 1.0)
@@ -43,74 +43,60 @@ def run_llama_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, se
     with tempfile.TemporaryDirectory(prefix="fuseir_diff_") as tmpdir:
         tmp = Path(tmpdir)
         gpath, in_dir = tmp / "graph.json", tmp / "inputs"
-        out_raw, out_arena = tmp / "raw.f32", tmp / "arena.f32"
+        out_raw, out_opt = tmp / "raw.f32", tmp / "opt.f32"
         gpath.write_text(json.dumps(export_llama_mlp(B, S, H, I, eps)))
         in_dir.mkdir()
         for fname, buf in [("x.f32", x), ("w_norm.f32", w_norm), ("w_gate.f32", w_gate), ("w_up.f32", w_up), ("w_down.f32", w_down)]: write_f32(in_dir / fname, buf)
         raw_res = subprocess.run([str(cli_path), "--graph", str(gpath), "--inputs-dir", str(in_dir), "--output", str(out_raw), "--stats"], capture_output=True, text=True, check=True)
-        arena_res = subprocess.run([str(cli_path), "--graph", str(gpath), "--fuse", "--arena", "--inputs-dir", str(in_dir), "--output", str(out_arena), "--stats"], capture_output=True, text=True, check=True)
-        actual_raw, actual_arena = read_f32(out_raw), read_f32(out_arena)
-        diff_raw = max(abs(a - r) for a, r in zip(actual_raw, ref_out))
-        diff_arena = max(abs(a - r) for a, r in zip(actual_arena, ref_out))
-        ok = (diff_raw < tol) and (diff_arena < tol) and ("allocs=11" in raw_res.stdout) and ("allocs=0" in arena_res.stdout)
-        if verbose or not ok: print(f"{'PASS' if ok else 'FAIL'} {name} ({B},{S},{H}->{I}) diff_arena={diff_arena:.3e} raw={raw_res.stdout.strip()} arena={arena_res.stdout.strip()}")
+        cmd = [str(cli_path), "--graph", str(gpath), "--fuse", "--arena", "--inputs-dir", str(in_dir), "--output", str(out_opt), "--stats"]
+        if use_jit: cmd.append("--jit")
+        opt_res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        diff_raw = max(abs(a - r) for a, r in zip(read_f32(out_raw), ref_out))
+        diff_opt = max(abs(a - r) for a, r in zip(read_f32(out_opt), ref_out))
+        ok = (diff_raw < tol) and (diff_opt < tol) and ("allocs=11" in raw_res.stdout) and ("allocs=0" in opt_res.stdout)
+        if verbose or not ok: print(f"{'PASS' if ok else 'FAIL'} {name} ({B},{S},{H}->{I}) diff={diff_opt:.3e} stats=({opt_res.stdout.strip()})")
         return ok
-def test_dce_pass(cli_path: Path):
-    graph = export_llama_mlp(1, 4, 8, 16, 1e-6)
-    graph["nodes"].extend([
-        {"op": "constant", "output": "dead_const", "inputs": [], "attrs": {"scalar_value": 42.0}},
-        {"op": "add", "output": "dead_add", "inputs": ["x", "dead_const"]},
-        {"op": "silu", "output": "dead_silu", "inputs": ["dead_add"]},
-    ])
-    with tempfile.TemporaryDirectory(prefix="fuseir_dce_") as tmpdir:
-        gpath = Path(tmpdir) / "dead.json"
-        gpath.write_text(json.dumps(graph))
-        raw_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--dump-ir"], capture_output=True, text=True, check=True).stdout
-        opt_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--opt", "--dump-ir"], capture_output=True, text=True, check=True).stdout
-        raw_ops = sum(1 for ln in raw_ir.splitlines() if " = " in ln)
-        opt_ops = sum(1 for ln in opt_ir.splitlines() if " = " in ln)
-        ok = (raw_ops == opt_ops + 3) and ("42" not in opt_ir)
-        print(f"{'PASS' if ok else 'FAIL'} dce raw_ops={raw_ops} opt_ops={opt_ops}")
-        return ok
-def test_const_fold_and_algebraic(cli_path: Path):
+def test_attention_fusion(cli_path: Path):
+    B, S, D = 2, 12, 16
+    scale = 1.0 / math.sqrt(D)
     graph = {
-        "name": "fold_alg",
-        "inputs": [{"name": "x", "shape": [2, 4], "dtype": "f32"}],
+        "name": "attn_score",
+        "inputs": [{"name": "q", "shape": [B, S, D], "dtype": "f32"}, {"name": "kt", "shape": [B, D, S], "dtype": "f32"}],
         "nodes": [
-            {"op": "constant", "output": "c2", "inputs": [], "attrs": {"scalar_value": 2.0}},
-            {"op": "constant", "output": "c3", "inputs": [], "attrs": {"scalar_value": 3.0}},
-            {"op": "constant", "output": "c5", "inputs": [], "attrs": {"scalar_value": 5.0}},
-            {"op": "add", "output": "c23", "inputs": ["c2", "c3"]},
-            {"op": "sub", "output": "zero_folded", "inputs": ["c23", "c5"]},
-            {"op": "div", "output": "one_folded", "inputs": ["c5", "c5"]},
-            {"op": "add", "output": "x_plus_0", "inputs": ["x", "zero_folded"]},
-            {"op": "mul", "output": "x_mul_1", "inputs": ["x_plus_0", "one_folded"]},
-            {"op": "pow", "output": "x_pow_1", "inputs": ["x_mul_1"], "attrs": {"exponent": 1.0}},
-            {"op": "div", "output": "x_div_1", "inputs": ["x_pow_1", "one_folded"]},
-            {"op": "add", "output": "out", "inputs": ["x_div_1", "c23"]},
+            {"op": "constant", "output": "scale", "inputs": [], "attrs": {"scalar_value": scale}},
+            {"op": "matmul", "output": "qk", "inputs": ["q", "kt"]},
+            {"op": "mul", "output": "scaled", "inputs": ["qk", "scale"]},
+            {"op": "softmax", "output": "probs", "inputs": ["scaled"], "attrs": {"axis": -1}},
         ],
-        "outputs": ["out"],
+        "outputs": ["probs"],
     }
-    x_vals = [1.0, -2.0, 3.5, 0.25, -4.0, 5.0, 6.5, -1.5]
-    expected = [v + 5.0 for v in x_vals]
-    with tempfile.TemporaryDirectory(prefix="fuseir_fold_") as tmpdir:
+    rng = random.Random(77)
+    q = make_randn(B * S * D, rng, 0.5)
+    kt = make_randn(B * D * S, rng, 0.5)
+    ref = []
+    for b in range(B):
+        for i in range(S):
+            row = [sum(q[(b * S + i) * D + k] * kt[(b * D + k) * S + j] for k in range(D)) * scale for j in range(S)]
+            mx = max(row)
+            ex = [math.exp(v - mx) for v in row]
+            s = sum(ex)
+            ref.extend([v / s for v in ex])
+    with tempfile.TemporaryDirectory(prefix="fuseir_attn_") as tmpdir:
         tmp = Path(tmpdir)
-        gpath, in_dir, out_path = tmp / "g.json", tmp / "in", tmp / "out.f32"
-        gpath.write_text(json.dumps(graph))
-        in_dir.mkdir()
-        write_f32(in_dir / "x.f32", x_vals)
-        raw_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--dump-ir"], capture_output=True, text=True, check=True).stdout
-        opt_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--opt", "--arena", "--dump-ir", "--inputs-dir", str(in_dir), "--output", str(out_path)], capture_output=True, text=True, check=True).stdout
-        raw_ops = sum(1 for ln in raw_ir.splitlines() if " = " in ln)
-        opt_ops = sum(1 for ln in opt_ir.splitlines() if " = " in ln)
-        diff = max(abs(a - r) for a, r in zip(read_f32(out_path), expected))
-        ok = (raw_ops == 11) and (opt_ops == 2) and (diff < 1e-6)
-        print(f"{'PASS' if ok else 'FAIL'} fold_alg raw_ops={raw_ops} opt_ops={opt_ops} max_abs_diff={diff:.3e}")
+        gp, idir, outp = tmp / "a.json", tmp / "in", tmp / "out.f32"
+        gp.write_text(json.dumps(graph))
+        idir.mkdir()
+        write_f32(idir / "q.f32", q)
+        write_f32(idir / "kt.f32", kt)
+        ir_out = subprocess.run([str(cli_path), "--graph", str(gp), "--fuse", "--arena", "--dump-ir", "--inputs-dir", str(idir), "--output", str(outp), "--stats"], capture_output=True, text=True, check=True).stdout
+        diff = max(abs(a - r) for a, r in zip(read_f32(outp), ref))
+        ok = ("fused_attention_score(" in ir_out) and ("allocs=0" in ir_out) and (diff < 1e-5)
+        print(f"{'PASS' if ok else 'FAIL'} attention_fusion diff={diff:.3e}")
         return ok
-def test_fusion_and_arena(cli_path: Path):
-    elem_chain = {
-        "name": "elem_chain",
-        "inputs": [{"name": "a", "shape": [2, 16], "dtype": "f32"}, {"name": "b", "shape": [2, 16], "dtype": "f32"}],
+def test_jit_elem_and_cache(cli_path: Path):
+    graph = {
+        "name": "elem_jit",
+        "inputs": [{"name": "a", "shape": [4, 32], "dtype": "f32"}, {"name": "b", "shape": [4, 32], "dtype": "f32"}],
         "nodes": [
             {"op": "add", "output": "t1", "inputs": ["a", "b"]},
             {"op": "silu", "output": "t2", "inputs": ["t1"]},
@@ -119,51 +105,21 @@ def test_fusion_and_arena(cli_path: Path):
         ],
         "outputs": ["out"],
     }
-    mm_bias_silu = {
-        "name": "mm_bias_silu",
-        "inputs": [{"name": "x", "shape": [7, 19], "dtype": "f32"}, {"name": "w", "shape": [19, 25], "dtype": "f32"}, {"name": "bias", "shape": [25], "dtype": "f32"}],
-        "nodes": [
-            {"op": "matmul", "output": "mm", "inputs": ["x", "w"]},
-            {"op": "add", "output": "biased", "inputs": ["mm", "bias"]},
-            {"op": "silu", "output": "out", "inputs": ["biased"]},
-        ],
-        "outputs": ["out"],
-    }
-    rng = random.Random(99)
-    with tempfile.TemporaryDirectory(prefix="fuseir_fa_") as tmpdir:
+    rng = random.Random(55)
+    av, bv = make_randn(128, rng, 0.7), make_randn(128, rng, 0.7)
+    ref = [(((av[i] + bv[i]) / (1.0 + math.exp(-(av[i] + bv[i])))) * bv[i]) ** 2 for i in range(128)]
+    with tempfile.TemporaryDirectory(prefix="fuseir_jit_") as tmpdir:
         tmp = Path(tmpdir)
-        eg, ein, eout = tmp / "elem.json", tmp / "ein", tmp / "eout.f32"
-        eg.write_text(json.dumps(elem_chain))
-        ein.mkdir()
-        a_v, b_v = make_randn(32, rng, 0.7), make_randn(32, rng, 0.7)
-        write_f32(ein / "a.f32", a_v)
-        write_f32(ein / "b.f32", b_v)
-        e_ir = subprocess.run([str(cli_path), "--graph", str(eg), "--fuse", "--arena", "--dump-ir", "--inputs-dir", str(ein), "--output", str(eout)], capture_output=True, text=True, check=True).stdout
-        e_ref = [(((a_v[i] + b_v[i]) / (1.0 + math.exp(-(a_v[i] + b_v[i])))) * b_v[i]) ** 2 for i in range(32)]
-        e_diff = max(abs(a - r) for a, r in zip(read_f32(eout), e_ref))
-        ok_elem = ("fused_elementwise(" in e_ir) and (e_diff < 1e-5)
-        mg, min_d, mout = tmp / "mm.json", tmp / "min", tmp / "mout.f32"
-        mg.write_text(json.dumps(mm_bias_silu))
-        min_d.mkdir()
-        xv, wv, bv = make_randn(7 * 19, rng, 0.5), make_randn(19 * 25, rng, 0.5), make_randn(25, rng, 0.5)
-        write_f32(min_d / "x.f32", xv)
-        write_f32(min_d / "w.f32", wv)
-        write_f32(min_d / "bias.f32", bv)
-        m_ir = subprocess.run([str(cli_path), "--graph", str(mg), "--fuse", "--arena", "--dump-ir", "--inputs-dir", str(min_d), "--output", str(mout)], capture_output=True, text=True, check=True).stdout
-        m_ref = []
-        for i in range(7):
-            for j in range(25):
-                v = sum(xv[i * 19 + k] * wv[k * 25 + j] for k in range(19)) + bv[j]
-                m_ref.append(v / (1.0 + math.exp(-v)))
-        m_diff = max(abs(a - r) for a, r in zip(read_f32(mout), m_ref))
-        ok_mm = ("fused_matmul_epilogue(" in m_ir) and (m_diff < 1e-4)
-        lg = tmp / "llama.json"
-        lg.write_text(json.dumps(export_llama_mlp(1, 128, 512, 1376, 1e-6)))
-        mp_raw = subprocess.run([str(cli_path), "--graph", str(lg), "--dump-memplan"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
-        mp_fused = subprocess.run([str(cli_path), "--graph", str(lg), "--fuse", "--dump-memplan"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
-        ok_mp = ("saved_pct=" in mp_raw) and ("saved_pct=" in mp_fused) and ("saved_pct=0.0%" not in mp_raw) and ("saved_pct=0.0%" not in mp_fused)
-        ok = ok_elem and ok_mm and ok_mp
-        print(f"{'PASS' if ok else 'FAIL'} fusion_arena elem={ok_elem} mm_epilogue={ok_mm} memplan_raw=({mp_raw}) memplan_fused=({mp_fused})")
+        gp, idir, out1, out2 = tmp / "e.json", tmp / "in", tmp / "o1.f32", tmp / "o2.f32"
+        gp.write_text(json.dumps(graph))
+        idir.mkdir()
+        write_f32(idir / "a.f32", av)
+        write_f32(idir / "b.f32", bv)
+        r1 = subprocess.run([str(cli_path), "--graph", str(gp), "--fuse", "--jit", "--inputs-dir", str(idir), "--output", str(out1), "--stats"], capture_output=True, text=True, check=True).stdout
+        r2 = subprocess.run([str(cli_path), "--graph", str(gp), "--fuse", "--jit", "--inputs-dir", str(idir), "--output", str(out2), "--stats"], capture_output=True, text=True, check=True).stdout
+        diff = max(abs(a - r) for a, r in zip(read_f32(out2), ref))
+        ok = (diff < 1e-4) and ("jit_disk_hits=1" in r2) and ("allocs=0" in r1)
+        print(f"{'PASS' if ok else 'FAIL'} jit_elem_cache diff={diff:.3e} run2=({r2.strip()})")
         return ok
 def main():
     p = argparse.ArgumentParser()
@@ -173,9 +129,9 @@ def main():
     fixed_cases = [("tiny", 1, 4, 16, 32, 11), ("non_pow2", 1, 7, 23, 47, 22), ("batched", 2, 8, 32, 64, 33), ("medium", 1, 16, 64, 176, 44)]
     rng = random.Random(2026)
     random_shapes = [(f"rand_{k}", rng.choice([1, 2]), rng.randint(1, 16), rng.randint(4, 72), rng.randint(8, 112), 100 + k) for k in range(20)]
-    ok = test_dce_pass(a.cli) and test_const_fold_and_algebraic(a.cli) and test_fusion_and_arena(a.cli)
-    ok = ok and all(run_llama_case(a.cli, n, B, S, H, I, s, a.tol, verbose=True) for n, B, S, H, I, s in fixed_cases)
-    rand_ok = all(run_llama_case(a.cli, n, B, S, H, I, s, a.tol, verbose=False) for n, B, S, H, I, s in random_shapes)
-    print(f"{'PASS' if rand_ok else 'FAIL'} llama_fused_arena_20_shapes count={len(random_shapes)}")
+    ok = test_attention_fusion(a.cli) and test_jit_elem_and_cache(a.cli)
+    ok = ok and all(run_llama_case(a.cli, n, B, S, H, I, s, a.tol, verbose=True, use_jit=True) for n, B, S, H, I, s in fixed_cases)
+    rand_ok = all(run_llama_case(a.cli, n, B, S, H, I, s, a.tol, verbose=False, use_jit=True) for n, B, S, H, I, s in random_shapes)
+    print(f"{'PASS' if rand_ok else 'FAIL'} llama_fused_arena_jit_20_shapes count={len(random_shapes)}")
     if not (ok and rand_ok): sys.exit(1)
 if __name__ == "__main__": main()

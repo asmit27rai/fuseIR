@@ -2,10 +2,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+#if defined(_OPENMP)
+#include <omp.h>
 #endif
 using namespace std;
 namespace fuseir::ops {
@@ -74,6 +78,14 @@ inline float avx2_hsum_ps(__m256 v) {
     sum = _mm_hadd_ps(sum, sum);
     return _mm_cvtss_f32(sum);
 }
+inline float avx2_hmax_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
 inline bool can_vectorize_sub_ops(const vector<FusedSubOp>& ops) {
     for (const auto& s : ops) if (s.op == OpType::Pow && s.exponent != 2.0f) return false;
     return true;
@@ -93,23 +105,14 @@ inline __m256 eval_sub_op_avx2(const FusedSubOp& sub, const __m256* reg) {
 void pack_b_panel(const float* B, int64_t ldb, int64_t kb, int64_t nb, float* packed) {
     int64_t j = 0;
     for (; j + 16 <= nb; j += 16) {
-        for (int64_t k = 0; k < kb; ++k) {
-            memcpy(packed, B + k * ldb + j, 16 * sizeof(float));
-            packed += 16;
-        }
+        for (int64_t k = 0; k < kb; ++k) { memcpy(packed, B + k * ldb + j, 16 * sizeof(float)); packed += 16; }
     }
     for (; j + 8 <= nb; j += 8) {
-        for (int64_t k = 0; k < kb; ++k) {
-            memcpy(packed, B + k * ldb + j, 8 * sizeof(float));
-            packed += 8;
-        }
+        for (int64_t k = 0; k < kb; ++k) { memcpy(packed, B + k * ldb + j, 8 * sizeof(float)); packed += 8; }
     }
     if (j < nb) {
         const int64_t rem = nb - j;
-        for (int64_t k = 0; k < kb; ++k) {
-            memcpy(packed, B + k * ldb + j, static_cast<size_t>(rem) * sizeof(float));
-            packed += rem;
-        }
+        for (int64_t k = 0; k < kb; ++k) { memcpy(packed, B + k * ldb + j, static_cast<size_t>(rem) * sizeof(float)); packed += rem; }
     }
 }
 void gemm_tile_avx2(const float* A, int64_t lda, const float* packed_B, float* C, int64_t ldc, int64_t mb, int64_t nb, int64_t kb, bool first_k) {
@@ -170,10 +173,7 @@ void gemm_tile_avx2(const float* A, int64_t lda, const float* packed_B, float* C
             __m256 c0 = first_k ? _mm256_setzero_ps() : _mm256_loadu_ps(C + i * ldc + j);
             const float* bp = bp_col;
             const float* ai = A + i * lda;
-            for (int64_t k = 0; k < kb; ++k) {
-                c0 = _mm256_fmadd_ps(_mm256_set1_ps(ai[k]), _mm256_loadu_ps(bp), c0);
-                bp += 8;
-            }
+            for (int64_t k = 0; k < kb; ++k) { c0 = _mm256_fmadd_ps(_mm256_set1_ps(ai[k]), _mm256_loadu_ps(bp), c0); bp += 8; }
             _mm256_storeu_ps(C + i * ldc + j, c0);
         }
         bp_col += kb * 8;
@@ -195,8 +195,11 @@ void gemm_tile_avx2(const float* A, int64_t lda, const float* packed_B, float* C
 #endif
 void gemm_2d_blocked(const float* A, const float* B, float* C, int64_t M, int64_t K, int64_t N) {
 #if defined(__AVX2__)
-    alignas(64) float pack_b[kTileK * kTileN];
-    for (int64_t jc = 0; jc < N; jc += kTileN) {
+    const int64_t n_tiles = (N + kTileN - 1) / kTileN;
+    #pragma omp parallel for schedule(static) if(n_tiles >= 2 && M * K * N >= 262144)
+    for (int64_t jt = 0; jt < n_tiles; ++jt) {
+        alignas(64) float pack_b[kTileK * kTileN];
+        const int64_t jc = jt * kTileN;
         const int64_t nb = min(kTileN, N - jc);
         for (int64_t pc = 0; pc < K; pc += kTileK) {
             const int64_t kb = min(kTileK, K - pc);
@@ -209,6 +212,7 @@ void gemm_2d_blocked(const float* A, const float* B, float* C, int64_t M, int64_
     }
 #else
     memset(C, 0, static_cast<size_t>(M * N) * sizeof(float));
+    #pragma omp parallel for schedule(static) if(M * K * N >= 262144)
     for (int64_t ic = 0; ic < M; ic += kTileM) {
         const int64_t i_end = min(M, ic + kTileM);
         for (int64_t pc = 0; pc < K; pc += kTileK) {
@@ -225,6 +229,47 @@ void gemm_2d_blocked(const float* A, const float* B, float* C, int64_t M, int64_
         }
     }
 #endif
+}
+void softmax_last_dim_scaled_inplace(const float* src, float* dst, int64_t rows, int64_t D, float scale) {
+    #pragma omp parallel for schedule(static) if(rows >= 32 && rows * D >= 8192)
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* in_r = src + r * D;
+        float* out_r = dst + r * D;
+        float max_val = -numeric_limits<float>::infinity();
+        int64_t c = 0;
+#if defined(__AVX2__)
+        if (D >= 8) {
+            const __m256 vscale = _mm256_set1_ps(scale);
+            __m256 vmax = _mm256_set1_ps(-numeric_limits<float>::infinity());
+            for (; c + 8 <= D; c += 8) vmax = _mm256_max_ps(vmax, _mm256_mul_ps(_mm256_loadu_ps(in_r + c), vscale));
+            max_val = avx2_hmax_ps(vmax);
+        }
+#endif
+        for (; c < D; ++c) max_val = max(max_val, in_r[c] * scale);
+        double sum = 0.0;
+        c = 0;
+#if defined(__AVX2__)
+        if (D >= 8) {
+            const __m256 vscale = _mm256_set1_ps(scale);
+            const __m256 vmax = _mm256_set1_ps(max_val);
+            __m256 vsum = _mm256_setzero_ps();
+            for (; c + 8 <= D; c += 8) {
+                __m256 ve = avx2_exp_ps(_mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(in_r + c), vscale), vmax));
+                _mm256_storeu_ps(out_r + c, ve);
+                vsum = _mm256_add_ps(vsum, ve);
+            }
+            sum = static_cast<double>(avx2_hsum_ps(vsum));
+        }
+#endif
+        for (; c < D; ++c) { float e = expf(in_r[c] * scale - max_val); out_r[c] = e; sum += static_cast<double>(e); }
+        const float inv_sum = static_cast<float>(1.0 / sum);
+        c = 0;
+#if defined(__AVX2__)
+        const __m256 vinv = _mm256_set1_ps(inv_sum);
+        for (; c + 8 <= D; c += 8) _mm256_storeu_ps(out_r + c, _mm256_mul_ps(_mm256_loadu_ps(out_r + c), vinv));
+#endif
+        for (; c < D; ++c) out_r[c] *= inv_sum;
+    }
 }
 template <typename BinaryFn>
 void binary_op_into(const Tensor& a, const Tensor& b, Tensor& out, BinaryFn fn) {
@@ -308,6 +353,34 @@ void mean_into(const Tensor& x, int64_t axis, bool keep_dims, Tensor& out) {
         }
     }
 }
+void softmax_into(const Tensor& x, int64_t axis, Tensor& out) {
+    const int64_t rank = x.ndim();
+    if (rank == 0) throw invalid_argument("softmax cannot operate on 0D scalar");
+    if (axis < 0) axis += rank;
+    if (axis < 0 || axis >= rank) throw invalid_argument("softmax axis out of bounds");
+    if (axis == rank - 1) {
+        const int64_t D = x.shape().back();
+        softmax_last_dim_scaled_inplace(x.data(), out.data(), x.numel() / D, D, 1.0f);
+        return;
+    }
+    const Shape& s = x.shape();
+    int64_t outer = 1, reduce_dim = s[axis], inner = 1;
+    for (int64_t d = 0; d < axis; ++d) outer *= s[d];
+    for (int64_t d = axis + 1; d < rank; ++d) inner *= s[d];
+    const float* px = x.data();
+    float* po = out.data();
+    for (int64_t o = 0; o < outer; ++o) {
+        for (int64_t in = 0; in < inner; ++in) {
+            const int64_t base = o * reduce_dim * inner + in;
+            float mx = -numeric_limits<float>::infinity();
+            for (int64_t r = 0; r < reduce_dim; ++r) mx = max(mx, px[base + r * inner]);
+            double sum = 0.0;
+            for (int64_t r = 0; r < reduce_dim; ++r) { float e = expf(px[base + r * inner] - mx); po[base + r * inner] = e; sum += static_cast<double>(e); }
+            float inv = static_cast<float>(1.0 / sum);
+            for (int64_t r = 0; r < reduce_dim; ++r) po[base + r * inner] *= inv;
+        }
+    }
+}
 void matmul_into(const Tensor& a, const Tensor& b, Tensor& out) {
     const Shape& sa = a.shape(), sb = b.shape();
     if ((sa.size() == 2 && sb.size() == 2) || (sa.size() == 3 && sb.size() == 2)) {
@@ -319,9 +392,7 @@ void matmul_into(const Tensor& a, const Tensor& b, Tensor& out) {
     if (sa.size() == 3 && sb.size() == 3) {
         const int64_t B = sa[0], M = sa[1], K = sa[2], N = sb[2];
         if (sb[0] != B || sb[1] != K) throw invalid_argument("Batched MatMul mismatch");
-        for (int64_t batch = 0; batch < B; ++batch) {
-            gemm_2d_blocked(a.data() + batch * M * K, b.data() + batch * K * N, out.data() + batch * M * N, M, K, N);
-        }
+        for (int64_t batch = 0; batch < B; ++batch) gemm_2d_blocked(a.data() + batch * M * K, b.data() + batch * K * N, out.data() + batch * M * N, M, K, N);
         return;
     }
     throw invalid_argument("Unsupported MatMul ranks: " + shape_to_string(sa) + " @ " + shape_to_string(sb));
@@ -333,6 +404,7 @@ void fused_rmsnorm_into(const Tensor& x, const Tensor& w_norm, float eps, Tensor
     const float* pw = w_norm.data();
     float* po = out.data();
     const double inv_h = 1.0 / static_cast<double>(H);
+    #pragma omp parallel for schedule(static) if(rows >= 32 && rows * H >= 16384)
     for (int64_t r = 0; r < rows; ++r) {
         const float* xr = px + r * H;
         float* orow = po + r * H;
@@ -376,28 +448,39 @@ void fused_elementwise_into(const vector<Tensor>& inputs, const vector<FusedSubO
         else { m_arr[i] = 2; fast_all = false; if (b_strides.empty()) b_strides.resize(n_in); b_strides[i] = broadcast_strides(inputs[i].shape(), inputs[i].strides(), out_shape); }
     }
     float* po = out.data();
-    float sreg_buf[64];
-    vector<float> dyn_reg;
-    float* reg = (n_reg <= 64) ? sreg_buf : (dyn_reg.resize(n_reg), dyn_reg.data());
     if (fast_all) {
-        int64_t flat = 0;
 #if defined(__AVX2__)
         if (n_reg <= 32 && can_vectorize_sub_ops(fused_ops)) {
-            alignas(32) __m256 vreg[32];
-            for (; flat + 8 <= total; flat += 8) {
+            const int64_t vec_end = (total / 8) * 8;
+            #pragma omp parallel for schedule(static) if(total >= 32768)
+            for (int64_t flat = 0; flat < vec_end; flat += 8) {
+                alignas(32) __m256 vreg[32];
                 for (size_t i = 0; i < n_in; ++i) vreg[i] = (m_arr[i] == 0) ? _mm256_loadu_ps(p_arr[i] + flat) : _mm256_set1_ps(p_arr[i][0]);
                 for (size_t op_i = 0; op_i < n_ops; ++op_i) vreg[n_in + op_i] = eval_sub_op_avx2(fused_ops[op_i], vreg);
                 _mm256_storeu_ps(po + flat, vreg[n_reg - 1]);
             }
+            float reg[32];
+            for (int64_t flat = vec_end; flat < total; ++flat) {
+                for (size_t i = 0; i < n_in; ++i) reg[i] = (m_arr[i] == 0) ? p_arr[i][flat] : p_arr[i][0];
+                for (size_t op_i = 0; op_i < n_ops; ++op_i) reg[n_in + op_i] = eval_sub_op(fused_ops[op_i], reg);
+                po[flat] = reg[n_reg - 1];
+            }
+            return;
         }
 #endif
-        for (; flat < total; ++flat) {
+        float sreg_buf[64];
+        vector<float> dyn_reg;
+        float* reg = (n_reg <= 64) ? sreg_buf : (dyn_reg.resize(n_reg), dyn_reg.data());
+        for (int64_t flat = 0; flat < total; ++flat) {
             for (size_t i = 0; i < n_in; ++i) reg[i] = (m_arr[i] == 0) ? p_arr[i][flat] : p_arr[i][0];
             for (size_t op_i = 0; op_i < n_ops; ++op_i) reg[n_in + op_i] = eval_sub_op(fused_ops[op_i], reg);
             po[flat] = reg[n_reg - 1];
         }
         return;
     }
+    float sreg_buf[64];
+    vector<float> dyn_reg;
+    float* reg = (n_reg <= 64) ? sreg_buf : (dyn_reg.resize(n_reg), dyn_reg.data());
     const Strides& so = out.strides();
     for (int64_t flat = 0; flat < total; ++flat) {
         for (size_t i = 0; i < n_in; ++i) {
@@ -430,15 +513,14 @@ void fused_matmul_epilogue_into(const Tensor& a, const Tensor& b, const vector<T
         else { em[i] = 3; simd_fast = false; if (e_strides.empty()) e_strides.resize(n_ext); e_strides[i] = broadcast_strides(extras[i].shape(), extras[i].strides(), out_shape); }
     }
     float* po = out.data();
-    float sreg_buf[64];
-    vector<float> dyn_reg;
-    float* reg = (n_reg <= 64) ? sreg_buf : (dyn_reg.resize(n_reg), dyn_reg.data());
     const int64_t rows = total / N;
     if (simd_fast) {
 #if defined(__AVX2__)
         if (n_reg <= 32 && can_vectorize_sub_ops(fused_ops)) {
-            alignas(32) __m256 vreg[32];
+            #pragma omp parallel for schedule(static) if(rows >= 16 && total >= 32768)
             for (int64_t r = 0; r < rows; ++r) {
+                alignas(32) __m256 vreg[32];
+                float reg[32];
                 const int64_t row_off = r * N;
                 int64_t j = 0;
                 for (; j + 8 <= N; j += 8) {
@@ -463,6 +545,9 @@ void fused_matmul_epilogue_into(const Tensor& a, const Tensor& b, const vector<T
             return;
         }
 #endif
+        float sreg_buf[64];
+        vector<float> dyn_reg;
+        float* reg = (n_reg <= 64) ? sreg_buf : (dyn_reg.resize(n_reg), dyn_reg.data());
         for (int64_t r = 0; r < rows; ++r) {
             const int64_t row_off = r * N;
             for (int64_t j = 0; j < N; ++j) {
@@ -475,6 +560,9 @@ void fused_matmul_epilogue_into(const Tensor& a, const Tensor& b, const vector<T
         }
         return;
     }
+    float sreg_buf[64];
+    vector<float> dyn_reg;
+    float* reg = (n_reg <= 64) ? sreg_buf : (dyn_reg.resize(n_reg), dyn_reg.data());
     const Strides& so = out.strides();
     for (int64_t flat = 0; flat < total; ++flat) {
         reg[0] = po[flat];
@@ -487,6 +575,11 @@ void fused_matmul_epilogue_into(const Tensor& a, const Tensor& b, const vector<T
         for (size_t op_i = 0; op_i < n_ops; ++op_i) reg[n_in + op_i] = eval_sub_op(fused_ops[op_i], reg);
         po[flat] = reg[n_reg - 1];
     }
+}
+void fused_attention_score_into(const Tensor& q, const Tensor& kt, float scale, Tensor& out) {
+    matmul_into(q, kt, out);
+    const int64_t D = out.shape().back();
+    softmax_last_dim_scaled_inplace(out.data(), out.data(), out.numel() / D, D, scale);
 }
 Tensor add(const Tensor& a, const Tensor& b) { Tensor out(broadcast_shapes(a.shape(), b.shape())); add_into(a, b, out); return out; }
 Tensor sub(const Tensor& a, const Tensor& b) { Tensor out(broadcast_shapes(a.shape(), b.shape())); sub_into(a, b, out); return out; }
@@ -501,16 +594,13 @@ Tensor mean(const Tensor& x, int64_t axis, bool keep_dims) {
     mean_into(x, axis, keep_dims, out);
     return out;
 }
+Tensor softmax(const Tensor& x, int64_t axis) { Tensor out(x.shape()); softmax_into(x, axis, out); return out; }
 Tensor matmul(const Tensor& a, const Tensor& b) {
     Tensor out(infer_op_output_shape(OpType::MatMul, {a.shape(), b.shape()}, {}));
     matmul_into(a, b, out);
     return out;
 }
-Tensor fused_rmsnorm(const Tensor& x, const Tensor& w_norm, float eps) {
-    Tensor out(x.shape());
-    fused_rmsnorm_into(x, w_norm, eps, out);
-    return out;
-}
+Tensor fused_rmsnorm(const Tensor& x, const Tensor& w_norm, float eps) { Tensor out(x.shape()); fused_rmsnorm_into(x, w_norm, eps, out); return out; }
 Tensor fused_elementwise(const vector<Tensor>& inputs, const vector<FusedSubOp>& fused_ops, const Shape& out_shape) {
     Tensor out(out_shape);
     fused_elementwise_into(inputs, fused_ops, out);
@@ -519,6 +609,11 @@ Tensor fused_elementwise(const vector<Tensor>& inputs, const vector<FusedSubOp>&
 Tensor fused_matmul_epilogue(const Tensor& a, const Tensor& b, const vector<Tensor>& extras, const vector<FusedSubOp>& fused_ops) {
     Tensor out(infer_op_output_shape(OpType::MatMul, {a.shape(), b.shape()}, {}));
     fused_matmul_epilogue_into(a, b, extras, fused_ops, out);
+    return out;
+}
+Tensor fused_attention_score(const Tensor& q, const Tensor& kt, float scale) {
+    Tensor out(infer_op_output_shape(OpType::FusedAttentionScore, {q.shape(), kt.shape()}, {}));
+    fused_attention_score_into(q, kt, scale, out);
     return out;
 }
 }

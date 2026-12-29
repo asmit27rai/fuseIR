@@ -9,7 +9,7 @@ namespace fuseir
 {
     namespace
     {
-        bool is_fused_op(OpType op) { return op == OpType::FusedElementwise || op == OpType::FusedRMSNorm || op == OpType::FusedMatMulEpilogue; }
+        bool is_fused_op(OpType op) { return op == OpType::FusedElementwise || op == OpType::FusedRMSNorm || op == OpType::FusedMatMulEpilogue || op == OpType::FusedAttentionScore; }
         string node_color(OpType op)
         {
             if (is_fused_op(op))

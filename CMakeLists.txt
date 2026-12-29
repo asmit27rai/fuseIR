@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(FUSEIR_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+find_package(OpenMP)
 add_library(fuseir_core STATIC
     src/tensor.cpp
     src/ops.cpp
@@ -18,10 +19,12 @@ add_library(fuseir_core STATIC
     src/dot_exporter.cpp
     src/liveness.cpp
     src/memory_planner.cpp
+    src/jit_codegen.cpp
     src/passes/dce.cpp
     src/passes/constant_folding.cpp
     src/passes/algebraic_simplify.cpp
     src/passes/rmsnorm_fusion.cpp
+    src/passes/attention_fusion.cpp
     src/passes/elementwise_fusion.cpp
     src/passes/matmul_epilogue_fusion.cpp
 )
@@ -29,6 +32,10 @@ target_include_directories(fuseir_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_compile_options(fuseir_core PRIVATE -Wall -Wextra -Wpedantic)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(fuseir_core PRIVATE -mavx2 -mfma)
+endif()
+target_link_libraries(fuseir_core PUBLIC ${CMAKE_DL_LIBS})
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(fuseir_core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 if(FUSEIR_ENABLE_SANITIZERS)
     target_compile_options(fuseir_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -g)

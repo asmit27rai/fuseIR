@@ -18,6 +18,7 @@ public:
     ValueId pow(ValueId x, float exponent, const string& name = "");
     ValueId rsqrt(ValueId x, const string& name = "");
     ValueId mean(ValueId x, int64_t axis = -1, bool keep_dims = true, const string& name = "");
+    ValueId softmax(ValueId x, int64_t axis = -1, const string& name = "");
     ValueId matmul(ValueId a, ValueId b, const string& name = "");
     void mark_output(ValueId id);
     IRGraph build();

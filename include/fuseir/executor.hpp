@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <vector>
 #include "fuseir/ir.hpp"
+#include "fuseir/jit_codegen.hpp"
 #include "fuseir/memory_planner.hpp"
 #include "fuseir/tensor.hpp"
 using namespace std;
@@ -35,14 +36,18 @@ public:
 };
 class ArenaExecutor {
 public:
-    explicit ArenaExecutor(const IRGraph& graph, bool verify_before_plan = true);
+    explicit ArenaExecutor(const IRGraph& graph, bool verify_before_plan = true, bool use_jit = false);
     ExecutionResult run(const unordered_map<string, Tensor>& named_inputs);
     const MemoryPlan& memory_plan() const { return plan_; }
 private:
     const IRGraph& graph_;
+    bool use_jit_ = false;
     MemoryPlan plan_;
     MemoryArena arena_;
     vector<Tensor> env_;
     vector<Tensor> arg_buf_;
+    vector<const float*> ptr_buf_;
+    unordered_map<ValueId, JitElemFn> jit_elem_fns_;
+    unordered_map<ValueId, JitEpilogueFn> jit_epil_fns_;
 };
 }

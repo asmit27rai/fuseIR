@@ -40,6 +40,7 @@ ValueId GraphBuilder::silu(ValueId x, const string& name) { ValueId out = graph_
 ValueId GraphBuilder::pow(ValueId x, float exponent, const string& name) { ValueId out = graph_.create_value(name); OpAttrs attrs; attrs.exponent = exponent; graph_.add_node(OpNode{OpType::Pow, {x}, out, attrs, name}); return out; }
 ValueId GraphBuilder::rsqrt(ValueId x, const string& name) { ValueId out = graph_.create_value(name); graph_.add_node(OpNode{OpType::Rsqrt, {x}, out, {}, name}); return out; }
 ValueId GraphBuilder::mean(ValueId x, int64_t axis, bool keep_dims, const string& name) { ValueId out = graph_.create_value(name); OpAttrs attrs; attrs.axis = axis; attrs.keep_dims = keep_dims; graph_.add_node(OpNode{OpType::Mean, {x}, out, attrs, name}); return out; }
+ValueId GraphBuilder::softmax(ValueId x, int64_t axis, const string& name) { ValueId out = graph_.create_value(name); OpAttrs attrs; attrs.axis = axis; graph_.add_node(OpNode{OpType::Softmax, {x}, out, attrs, name}); return out; }
 ValueId GraphBuilder::matmul(ValueId a, ValueId b, const string& name) { ValueId out = graph_.create_value(name); graph_.add_node(OpNode{OpType::MatMul, {a, b}, out, {}, name}); return out; }
 void GraphBuilder::mark_output(ValueId id) { graph_.mark_output(id); }
 IRGraph GraphBuilder::build() {
@@ -144,8 +145,9 @@ IRGraph load_graph_from_json_string(const string& json_text) {
             case OpType::Pow: out_id = builder.pow(resolve(jinputs.at(0)), jattrs.value("exponent", 2.0f), out_name); break;
             case OpType::Rsqrt: out_id = builder.rsqrt(resolve(jinputs.at(0)), out_name); break;
             case OpType::Mean: out_id = builder.mean(resolve(jinputs.at(0)), jattrs.value("axis", -1), jattrs.value("keep_dims", true), out_name); break;
+            case OpType::Softmax: out_id = builder.softmax(resolve(jinputs.at(0)), jattrs.value("axis", -1), out_name); break;
             case OpType::MatMul: out_id = builder.matmul(resolve(jinputs.at(0)), resolve(jinputs.at(1)), out_name); break;
-            case OpType::Input: case OpType::FusedElementwise: case OpType::FusedRMSNorm: case OpType::FusedMatMulEpilogue: throw runtime_error("Unsupported op in JSON loader: " + op_type_to_string(op));
+            case OpType::Input: case OpType::FusedElementwise: case OpType::FusedRMSNorm: case OpType::FusedMatMulEpilogue: case OpType::FusedAttentionScore: throw runtime_error("Unsupported op in JSON loader: " + op_type_to_string(op));
         }
         if (name_to_id.count(out_name)) throw runtime_error("Duplicate output name in JSON graph: '" + out_name + "'");
         name_to_id[out_name] = out_id;

@@ -9,8 +9,8 @@ OpCategory classify_op(OpType op) {
         case OpType::Input: case OpType::Constant: return OpCategory::Source;
         case OpType::Add: case OpType::Sub: case OpType::Mul: case OpType::Div:
         case OpType::SiLU: case OpType::Pow: case OpType::Rsqrt: case OpType::FusedElementwise: return OpCategory::Elementwise;
-        case OpType::Mean: case OpType::FusedRMSNorm: return OpCategory::Reduction;
-        case OpType::MatMul: case OpType::FusedMatMulEpilogue: return OpCategory::Contraction;
+        case OpType::Mean: case OpType::Softmax: case OpType::FusedRMSNorm: return OpCategory::Reduction;
+        case OpType::MatMul: case OpType::FusedMatMulEpilogue: case OpType::FusedAttentionScore: return OpCategory::Contraction;
     }
     return OpCategory::Source;
 }
