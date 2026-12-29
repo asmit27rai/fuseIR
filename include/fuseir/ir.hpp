@@ -86,7 +86,6 @@ namespace fuseir
         const unordered_map<ValueId, Tensor> &constants() const { return constants_; }
         unordered_map<ValueId, Tensor> &mutable_constants() { return constants_; }
         optional<ValueId> find_value_by_name(const string &name) const;
-
     private:
         string name_;
         vector<ValueInfo> values_;

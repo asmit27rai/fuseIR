@@ -64,6 +64,15 @@ Tensor::Tensor(Shape shape, const vector<float>& values) : Tensor(move(shape), D
     if (static_cast<int64_t>(values.size()) != numel_) throw invalid_argument("Tensor data size (" + to_string(values.size()) + ") does not match shape numel (" + to_string(numel_) + ")");
     if (numel_ > 0) memcpy(data_.get(), values.data(), nbytes());
 }
+Tensor Tensor::view_arena(Shape shape, const shared_ptr<void>& owner, float* ptr, DType dtype) {
+    Tensor t;
+    t.shape_ = move(shape);
+    t.strides_ = compute_strides(t.shape_);
+    t.dtype_ = dtype;
+    t.numel_ = compute_numel(t.shape_);
+    t.data_ = shared_ptr<float>(owner, ptr);
+    return t;
+}
 Tensor Tensor::zeros(const Shape& shape) { return Tensor(shape, DType::FP32); }
 Tensor Tensor::full(const Shape& shape, float value) {
     Tensor t(shape, DType::FP32);

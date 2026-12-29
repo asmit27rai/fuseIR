@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <vector>
 #include "fuseir/ir.hpp"
+#include "fuseir/memory_planner.hpp"
 #include "fuseir/tensor.hpp"
 using namespace std;
 namespace fuseir {
@@ -31,5 +32,17 @@ struct ExecutionResult {
 class UnfusedExecutor {
 public:
     ExecutionResult run(const IRGraph& graph, const unordered_map<string, Tensor>& named_inputs, bool verify_before_run = true) const;
+};
+class ArenaExecutor {
+public:
+    explicit ArenaExecutor(const IRGraph& graph, bool verify_before_plan = true);
+    ExecutionResult run(const unordered_map<string, Tensor>& named_inputs);
+    const MemoryPlan& memory_plan() const { return plan_; }
+private:
+    const IRGraph& graph_;
+    MemoryPlan plan_;
+    MemoryArena arena_;
+    vector<Tensor> env_;
+    vector<Tensor> arg_buf_;
 };
 }

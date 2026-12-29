@@ -16,6 +16,8 @@ add_library(fuseir_core STATIC
     src/pass.cpp
     src/fusion_analysis.cpp
     src/dot_exporter.cpp
+    src/liveness.cpp
+    src/memory_planner.cpp
     src/passes/dce.cpp
     src/passes/constant_folding.cpp
     src/passes/algebraic_simplify.cpp
@@ -25,6 +27,9 @@ add_library(fuseir_core STATIC
 )
 target_include_directories(fuseir_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(fuseir_core PRIVATE -Wall -Wextra -Wpedantic)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_compile_options(fuseir_core PRIVATE -mavx2 -mfma)
+endif()
 if(FUSEIR_ENABLE_SANITIZERS)
     target_compile_options(fuseir_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -g)
     target_link_options(fuseir_core PUBLIC -fsanitize=address,undefined)

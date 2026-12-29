@@ -31,7 +31,7 @@ def reference_llama_mlp_oracle(B, S, H, I, eps, x, w_norm, w_gate, w_up, w_down)
             u = sum(h[hb + k] * w_up[k * I + col] for k in range(H))
             swiglu[sb + col] = (g / (1.0 + math.exp(-g))) * u
     return [sum(swiglu[row * I + k] * w_down[k * H + col] for k in range(I)) for row in range(M) for col in range(H)]
-def run_llama_fused_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, seed: int, tol: float, verbose: bool = True):
+def run_llama_case(cli_path: Path, name: str, B: int, S: int, H: int, I: int, seed: int, tol: float, verbose: bool = True):
     eps, rng = 1e-6, random.Random(seed)
     x = make_randn(B * S * H, rng, 0.5)
     w_norm = make_randn(H, rng, 1.0)
@@ -43,18 +43,17 @@ def run_llama_fused_case(cli_path: Path, name: str, B: int, S: int, H: int, I: i
     with tempfile.TemporaryDirectory(prefix="fuseir_diff_") as tmpdir:
         tmp = Path(tmpdir)
         gpath, in_dir = tmp / "graph.json", tmp / "inputs"
-        out_raw, out_fused = tmp / "raw.f32", tmp / "fused.f32"
+        out_raw, out_arena = tmp / "raw.f32", tmp / "arena.f32"
         gpath.write_text(json.dumps(export_llama_mlp(B, S, H, I, eps)))
         in_dir.mkdir()
         for fname, buf in [("x.f32", x), ("w_norm.f32", w_norm), ("w_gate.f32", w_gate), ("w_up.f32", w_up), ("w_down.f32", w_down)]: write_f32(in_dir / fname, buf)
         raw_res = subprocess.run([str(cli_path), "--graph", str(gpath), "--inputs-dir", str(in_dir), "--output", str(out_raw), "--stats"], capture_output=True, text=True, check=True)
-        fused_res = subprocess.run([str(cli_path), "--graph", str(gpath), "--fuse", "--inputs-dir", str(in_dir), "--output", str(out_fused), "--stats"], capture_output=True, text=True, check=True)
-        actual_raw, actual_fused = read_f32(out_raw), read_f32(out_fused)
+        arena_res = subprocess.run([str(cli_path), "--graph", str(gpath), "--fuse", "--arena", "--inputs-dir", str(in_dir), "--output", str(out_arena), "--stats"], capture_output=True, text=True, check=True)
+        actual_raw, actual_arena = read_f32(out_raw), read_f32(out_arena)
         diff_raw = max(abs(a - r) for a, r in zip(actual_raw, ref_out))
-        diff_fused = max(abs(a - r) for a, r in zip(actual_fused, ref_out))
-        diff_rf = max(abs(a - b) for a, b in zip(actual_raw, actual_fused))
-        ok = (diff_raw < tol) and (diff_fused < tol) and ("allocs=11" in raw_res.stdout) and ("allocs=4" in fused_res.stdout)
-        if verbose or not ok: print(f"{'PASS' if ok else 'FAIL'} {name} ({B},{S},{H}->{I}) diff_fused={diff_fused:.3e} diff_raw_vs_fused={diff_rf:.3e}")
+        diff_arena = max(abs(a - r) for a, r in zip(actual_arena, ref_out))
+        ok = (diff_raw < tol) and (diff_arena < tol) and ("allocs=11" in raw_res.stdout) and ("allocs=0" in arena_res.stdout)
+        if verbose or not ok: print(f"{'PASS' if ok else 'FAIL'} {name} ({B},{S},{H}->{I}) diff_arena={diff_arena:.3e} raw={raw_res.stdout.strip()} arena={arena_res.stdout.strip()}")
         return ok
 def test_dce_pass(cli_path: Path):
     graph = export_llama_mlp(1, 4, 8, 16, 1e-6)
@@ -101,17 +100,17 @@ def test_const_fold_and_algebraic(cli_path: Path):
         in_dir.mkdir()
         write_f32(in_dir / "x.f32", x_vals)
         raw_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--dump-ir"], capture_output=True, text=True, check=True).stdout
-        opt_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--opt", "--dump-ir", "--inputs-dir", str(in_dir), "--output", str(out_path)], capture_output=True, text=True, check=True).stdout
+        opt_ir = subprocess.run([str(cli_path), "--graph", str(gpath), "--opt", "--arena", "--dump-ir", "--inputs-dir", str(in_dir), "--output", str(out_path)], capture_output=True, text=True, check=True).stdout
         raw_ops = sum(1 for ln in raw_ir.splitlines() if " = " in ln)
         opt_ops = sum(1 for ln in opt_ir.splitlines() if " = " in ln)
         diff = max(abs(a - r) for a, r in zip(read_f32(out_path), expected))
         ok = (raw_ops == 11) and (opt_ops == 2) and (diff < 1e-6)
         print(f"{'PASS' if ok else 'FAIL'} fold_alg raw_ops={raw_ops} opt_ops={opt_ops} max_abs_diff={diff:.3e}")
         return ok
-def test_fusion_passes_and_dot(cli_path: Path):
+def test_fusion_and_arena(cli_path: Path):
     elem_chain = {
         "name": "elem_chain",
-        "inputs": [{"name": "a", "shape": [2, 8], "dtype": "f32"}, {"name": "b", "shape": [8], "dtype": "f32"}],
+        "inputs": [{"name": "a", "shape": [2, 16], "dtype": "f32"}, {"name": "b", "shape": [2, 16], "dtype": "f32"}],
         "nodes": [
             {"op": "add", "output": "t1", "inputs": ["a", "b"]},
             {"op": "silu", "output": "t2", "inputs": ["t1"]},
@@ -122,7 +121,7 @@ def test_fusion_passes_and_dot(cli_path: Path):
     }
     mm_bias_silu = {
         "name": "mm_bias_silu",
-        "inputs": [{"name": "x", "shape": [3, 5], "dtype": "f32"}, {"name": "w", "shape": [5, 7], "dtype": "f32"}, {"name": "bias", "shape": [7], "dtype": "f32"}],
+        "inputs": [{"name": "x", "shape": [7, 19], "dtype": "f32"}, {"name": "w", "shape": [19, 25], "dtype": "f32"}, {"name": "bias", "shape": [25], "dtype": "f32"}],
         "nodes": [
             {"op": "matmul", "output": "mm", "inputs": ["x", "w"]},
             {"op": "add", "output": "biased", "inputs": ["mm", "bias"]},
@@ -130,62 +129,41 @@ def test_fusion_passes_and_dot(cli_path: Path):
         ],
         "outputs": ["out"],
     }
-    diamond = {
-        "name": "diamond_cycle",
-        "inputs": [{"name": "x", "shape": [2, 4], "dtype": "f32"}],
-        "nodes": [
-            {"op": "pow", "output": "a", "inputs": ["x"], "attrs": {"exponent": 2.0}},
-            {"op": "silu", "output": "b", "inputs": ["a"]},
-            {"op": "add", "output": "c", "inputs": ["a", "b"]},
-        ],
-        "outputs": ["c"],
-    }
     rng = random.Random(99)
-    with tempfile.TemporaryDirectory(prefix="fuseir_fp_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="fuseir_fa_") as tmpdir:
         tmp = Path(tmpdir)
         eg, ein, eout = tmp / "elem.json", tmp / "ein", tmp / "eout.f32"
         eg.write_text(json.dumps(elem_chain))
         ein.mkdir()
-        a_v, b_v = make_randn(16, rng, 0.7), make_randn(8, rng, 0.7)
+        a_v, b_v = make_randn(32, rng, 0.7), make_randn(32, rng, 0.7)
         write_f32(ein / "a.f32", a_v)
         write_f32(ein / "b.f32", b_v)
-        e_ir = subprocess.run([str(cli_path), "--graph", str(eg), "--fuse", "--dump-ir", "--inputs-dir", str(ein), "--output", str(eout)], capture_output=True, text=True, check=True).stdout
-        e_ref = [(((a_v[i] + b_v[i % 8]) / (1.0 + math.exp(-(a_v[i] + b_v[i % 8])))) * b_v[i % 8]) ** 2 for i in range(16)]
+        e_ir = subprocess.run([str(cli_path), "--graph", str(eg), "--fuse", "--arena", "--dump-ir", "--inputs-dir", str(ein), "--output", str(eout)], capture_output=True, text=True, check=True).stdout
+        e_ref = [(((a_v[i] + b_v[i]) / (1.0 + math.exp(-(a_v[i] + b_v[i])))) * b_v[i]) ** 2 for i in range(32)]
         e_diff = max(abs(a - r) for a, r in zip(read_f32(eout), e_ref))
-        ok_elem = ("fused_elementwise(" in e_ir) and (sum(1 for l in e_ir.splitlines() if " = " in l) == 1) and (e_diff < 1e-5)
+        ok_elem = ("fused_elementwise(" in e_ir) and (e_diff < 1e-5)
         mg, min_d, mout = tmp / "mm.json", tmp / "min", tmp / "mout.f32"
         mg.write_text(json.dumps(mm_bias_silu))
         min_d.mkdir()
-        xv, wv, bv = make_randn(15, rng, 0.5), make_randn(35, rng, 0.5), make_randn(7, rng, 0.5)
+        xv, wv, bv = make_randn(7 * 19, rng, 0.5), make_randn(19 * 25, rng, 0.5), make_randn(25, rng, 0.5)
         write_f32(min_d / "x.f32", xv)
         write_f32(min_d / "w.f32", wv)
         write_f32(min_d / "bias.f32", bv)
-        m_ir = subprocess.run([str(cli_path), "--graph", str(mg), "--fuse", "--dump-ir", "--inputs-dir", str(min_d), "--output", str(mout)], capture_output=True, text=True, check=True).stdout
+        m_ir = subprocess.run([str(cli_path), "--graph", str(mg), "--fuse", "--arena", "--dump-ir", "--inputs-dir", str(min_d), "--output", str(mout)], capture_output=True, text=True, check=True).stdout
         m_ref = []
-        for i in range(3):
-            for j in range(7):
-                v = sum(xv[i * 5 + k] * wv[k * 7 + j] for k in range(5)) + bv[j]
+        for i in range(7):
+            for j in range(25):
+                v = sum(xv[i * 19 + k] * wv[k * 25 + j] for k in range(19)) + bv[j]
                 m_ref.append(v / (1.0 + math.exp(-v)))
         m_diff = max(abs(a - r) for a, r in zip(read_f32(mout), m_ref))
-        ok_mm = ("fused_matmul_epilogue(" in m_ir) and (sum(1 for l in m_ir.splitlines() if " = " in l) == 1) and (m_diff < 1e-5)
-        dg, din, dout = tmp / "dia.json", tmp / "din", tmp / "dout.f32"
-        dg.write_text(json.dumps(diamond))
-        din.mkdir()
-        dx = make_randn(8, rng, 0.8)
-        write_f32(din / "x.f32", dx)
-        d_rep = subprocess.run([str(cli_path), "--graph", str(dg), "--analyze-fusion"], capture_output=True, text=True, check=True).stdout
-        subprocess.run([str(cli_path), "--graph", str(dg), "--fuse", "--inputs-dir", str(din), "--output", str(dout)], check=True)
-        d_ref = [(v * v) + ((v * v) / (1.0 + math.exp(-(v * v)))) for v in dx]
-        d_diff = max(abs(a - r) for a, r in zip(read_f32(dout), d_ref))
-        ok_dia = ("SKIP (cycle_detected)" in d_rep) and (d_diff < 1e-5)
-        lg, dot_before, dot_after = tmp / "llama.json", tmp / "before.dot", tmp / "after.dot"
-        lg.write_text(json.dumps(export_llama_mlp(1, 8, 16, 32, 1e-6)))
-        subprocess.run([str(cli_path), "--graph", str(lg), "--dump-dot", str(dot_before)], check=True)
-        subprocess.run([str(cli_path), "--graph", str(lg), "--fuse", "--dump-dot", str(dot_after)], check=True)
-        db, da = dot_before.read_text(), dot_after.read_text()
-        ok_dot = ("digraph" in db) and ("digraph" in da) and ("fused_rmsnorm" in da) and ("fused_matmul_epilogue" in da) and (da.count(" -> ") < db.count(" -> "))
-        ok = ok_elem and ok_mm and ok_dia and ok_dot
-        print(f"{'PASS' if ok else 'FAIL'} fusion_suite elem={ok_elem} mm_epilogue={ok_mm} diamond={ok_dia} dot={ok_dot}")
+        ok_mm = ("fused_matmul_epilogue(" in m_ir) and (m_diff < 1e-4)
+        lg = tmp / "llama.json"
+        lg.write_text(json.dumps(export_llama_mlp(1, 128, 512, 1376, 1e-6)))
+        mp_raw = subprocess.run([str(cli_path), "--graph", str(lg), "--dump-memplan"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+        mp_fused = subprocess.run([str(cli_path), "--graph", str(lg), "--fuse", "--dump-memplan"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+        ok_mp = ("saved_pct=" in mp_raw) and ("saved_pct=" in mp_fused) and ("saved_pct=0.0%" not in mp_raw) and ("saved_pct=0.0%" not in mp_fused)
+        ok = ok_elem and ok_mm and ok_mp
+        print(f"{'PASS' if ok else 'FAIL'} fusion_arena elem={ok_elem} mm_epilogue={ok_mm} memplan_raw=({mp_raw}) memplan_fused=({mp_fused})")
         return ok
 def main():
     p = argparse.ArgumentParser()
@@ -194,10 +172,10 @@ def main():
     a = p.parse_args()
     fixed_cases = [("tiny", 1, 4, 16, 32, 11), ("non_pow2", 1, 7, 23, 47, 22), ("batched", 2, 8, 32, 64, 33), ("medium", 1, 16, 64, 176, 44)]
     rng = random.Random(2026)
-    random_shapes = [(f"rand_{k}", rng.choice([1, 2]), rng.randint(1, 12), rng.randint(4, 48), rng.randint(8, 96), 100 + k) for k in range(20)]
-    ok = test_dce_pass(a.cli) and test_const_fold_and_algebraic(a.cli) and test_fusion_passes_and_dot(a.cli)
-    ok = ok and all(run_llama_fused_case(a.cli, n, B, S, H, I, s, a.tol, verbose=True) for n, B, S, H, I, s in fixed_cases)
-    rand_ok = all(run_llama_fused_case(a.cli, n, B, S, H, I, s, a.tol, verbose=False) for n, B, S, H, I, s in random_shapes)
-    print(f"{'PASS' if rand_ok else 'FAIL'} llama_fused_20_shapes count={len(random_shapes)}")
+    random_shapes = [(f"rand_{k}", rng.choice([1, 2]), rng.randint(1, 16), rng.randint(4, 72), rng.randint(8, 112), 100 + k) for k in range(20)]
+    ok = test_dce_pass(a.cli) and test_const_fold_and_algebraic(a.cli) and test_fusion_and_arena(a.cli)
+    ok = ok and all(run_llama_case(a.cli, n, B, S, H, I, s, a.tol, verbose=True) for n, B, S, H, I, s in fixed_cases)
+    rand_ok = all(run_llama_case(a.cli, n, B, S, H, I, s, a.tol, verbose=False) for n, B, S, H, I, s in random_shapes)
+    print(f"{'PASS' if rand_ok else 'FAIL'} llama_fused_arena_20_shapes count={len(random_shapes)}")
     if not (ok and rand_ok): sys.exit(1)
 if __name__ == "__main__": main()

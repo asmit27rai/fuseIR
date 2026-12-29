@@ -20,6 +20,7 @@ public:
     Tensor() = default;
     explicit Tensor(Shape shape, DType dtype = DType::FP32);
     Tensor(Shape shape, const vector<float>& values);
+    static Tensor view_arena(Shape shape, const shared_ptr<void>& owner, float* ptr, DType dtype = DType::FP32);
     static Tensor zeros(const Shape& shape);
     static Tensor full(const Shape& shape, float value);
     static Tensor randn(const Shape& shape, uint64_t seed = 42, float stddev = 0.02f);
