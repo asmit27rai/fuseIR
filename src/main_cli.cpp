@@ -25,9 +25,10 @@
 #include "fuseir/passes/elementwise_fusion.hpp"
 #include "fuseir/passes/matmul_epilogue_fusion.hpp"
 #include "fuseir/passes/rmsnorm_fusion.hpp"
+#include "fuseir/profiler.hpp"
 using namespace std;
 int main(int argc, char** argv) {
-    string graph_path, inputs_dir, output_path, dot_path;
+    string graph_path, inputs_dir, output_path, dot_path, trace_path;
     bool dump_ir = false, print_stats = false, run_opt = false, run_fuse = false, analyze_fusion = false, dump_liveness = false, dump_memplan = false, use_arena = false, use_jit = false;
     int threads = 0, bench_iters = 0;
     for (int i = 1; i < argc; ++i) {
@@ -36,6 +37,7 @@ int main(int argc, char** argv) {
         else if (arg == "--inputs-dir" && i + 1 < argc) inputs_dir = argv[++i];
         else if (arg == "--output" && i + 1 < argc) output_path = argv[++i];
         else if (arg == "--dump-dot" && i + 1 < argc) dot_path = argv[++i];
+        else if (arg == "--trace" && i + 1 < argc) trace_path = argv[++i];
         else if (arg == "--threads" && i + 1 < argc) threads = stoi(argv[++i]);
         else if (arg == "--bench" && i + 1 < argc) bench_iters = stoi(argv[++i]);
         else if (arg == "--dump-ir") dump_ir = true;
@@ -96,6 +98,7 @@ int main(int argc, char** argv) {
                 for (int r = 0; r < runs; ++r) { res = exec.run(graph, inputs, r == 0); times_ms.push_back(res.stats.total_time_us / 1000.0); }
             }
             if (!output_path.empty() && !res.outputs.empty()) res.outputs[0].save_raw_f32(output_path);
+            if (!trace_path.empty()) fuseir::save_chrome_trace_file(res.stats, trace_path, graph.name());
             if (print_stats || bench_iters > 0) {
                 sort(times_ms.begin(), times_ms.end());
                 double med_ms = times_ms[times_ms.size() / 2];

@@ -13,6 +13,7 @@ struct OpProfile {
     ValueId output_id = 0;
     OpType op = OpType::Input;
     string name;
+    double start_us = 0.0;
     double duration_us = 0.0;
     size_t bytes_allocated = 0;
     size_t bytes_read = 0;

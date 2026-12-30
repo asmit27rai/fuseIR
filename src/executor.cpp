@@ -62,7 +62,7 @@ ExecutionResult UnfusedExecutor::run(const IRGraph& graph, const unordered_map<s
         size_t bytes_read = 0;
         for (ValueId in_id : node.inputs) bytes_read += env[in_id].nbytes();
         const size_t bytes_written = out.nbytes();
-        OpProfile prof{node.output, node.op, node.name.empty() ? op_type_to_string(node.op) : node.name, chrono::duration<double, micro>(op_end - op_start).count(), bytes_written, bytes_read, bytes_written};
+        OpProfile prof{node.output, node.op, node.name.empty() ? op_type_to_string(node.op) : node.name, chrono::duration<double, micro>(op_start - total_start).count(), chrono::duration<double, micro>(op_end - op_start).count(), bytes_written, bytes_read, bytes_written};
         result.stats.num_allocations += 1;
         result.stats.total_bytes_allocated += bytes_written;
         current_intermediate_bytes += bytes_written;
@@ -155,7 +155,7 @@ ExecutionResult ArenaExecutor::run(const unordered_map<string, Tensor>& named_in
         for (ValueId in_id : node.inputs) bytes_read += env_[in_id].nbytes();
         const size_t bytes_written = out.nbytes();
         result.stats.total_bytes_traffic += (bytes_read + bytes_written);
-        result.stats.op_profiles.push_back(OpProfile{node.output, node.op, node.name.empty() ? op_type_to_string(node.op) : node.name, chrono::duration<double, micro>(op_end - op_start).count(), 0, bytes_read, bytes_written});
+        result.stats.op_profiles.push_back(OpProfile{node.output, node.op, node.name.empty() ? op_type_to_string(node.op) : node.name, chrono::duration<double, micro>(op_start - total_start).count(), chrono::duration<double, micro>(op_end - op_start).count(), 0, bytes_read, bytes_written});
     }
     result.outputs.reserve(graph_.outputs().size());
     for (ValueId out_id : graph_.outputs()) result.outputs.push_back(env_[out_id]);
