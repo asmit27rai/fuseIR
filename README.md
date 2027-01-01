@@ -40,3 +40,5 @@ out = fn(x, w_norm, w_gate, w_up, w_down)
 ```bash
 ./build/fuseir_cli --graph model.json --fuse --jit --threads 6 --inputs-dir ./in --trace trace.json --stats
 ```
+
+Thanks
